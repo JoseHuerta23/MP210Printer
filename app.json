@@ -4,22 +4,62 @@
     "slug": "MP210Printer",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
+    "icon": "./assets/AppIcon-1024.png",
     "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./assets/AppIcon-1024.png",
+      "backgroundColor": "#2E6BEA",
+      "resizeMode": "contain"
+    },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.josehuerta.mp210printer",
+      "splash": {
+        "image": "./assets/AppIcon-1024.png",
+        "backgroundColor": "#2E6BEA",
+        "resizeMode": "contain",
+        "tabletImage": "./assets/AppIcon-1024.png"
+      }
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#2E6BEA",
+        "foregroundImage": "./assets/AppIcon-1024.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "com.josehuerta.mp210printer",
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
-      "favicon": "./assets/favicon.png"
+      "favicon": "./assets/AppIcon-1024.png"
+    },
+    "scheme": "mp210printer",
+    "plugins": [
+      "./plugins/withPDFRasterizer",
+      "./plugins/withShareExtension",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "MP210 Printer necesita acceso a tus fotos para añadirlas al ticket.",
+          "cameraPermission": "MP210 Printer necesita acceso a la cámara para tomar fotos e incluirlas en el ticket."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#2E6BEA",
+          "image": "./assets/AppIcon-1024.png",
+          "imageWidth": 200,
+          "resizeMode": "contain"
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "6a2c6da5-67a9-44d0-9b9f-8706bc68b5a1"
+      }
     }
   }
 }

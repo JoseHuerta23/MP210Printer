@@ -1,0 +1,291 @@
+import { BleManager, Device, State as BleState } from 'react-native-ble-plx';
+import base64 from 'base64-js';
+import { textToPrinterBytes } from './TextEncoding';
+import { grayscaleImageToEscPos } from './ImagePrinting';
+
+const SERVICE_UUID = '49535343-FE7D-4AE5-8FA9-9FAFD205E455';
+const WRITE_CHAR_UUID = '49535343-8841-43F4-A8D4-ECBE34729BB3';
+
+// Milisegundos de pausa entre chunks. Ajustar hacia abajo (ej. 10) si la
+// impresora no muestra artefactos; subir (ej. 30) si se corrompen líneas.
+// El delay se calcula dinámicamente en función del chunk size (ver chunkDelayMs).
+// No existe un valor fijo óptimo porque depende del tamaño del chunk negociado.
+
+export enum PrinterStatus {
+  DISCONNECTED = 'DISCONNECTED',
+  BLUETOOTH_OFF = 'BLUETOOTH_OFF',
+  SCANNING = 'SCANNING',
+  CONNECTING = 'CONNECTING',
+  CONNECTED = 'CONNECTED',
+  PRINTING = 'PRINTING',
+  ERROR = 'ERROR',
+}
+
+export type StatusListener = (status: PrinterStatus, message?: string) => void;
+
+/** Concatena varios arrays de bytes en uno solo, sin depender de Buffer */
+function concatBytes(chunks: number[][]): Uint8Array {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    result.set(c, offset);
+    offset += c.length;
+  }
+  return result;
+}
+
+class PrinterService {
+  private manager = new BleManager();
+  private device: Device | null = null;
+  private listeners: StatusListener[] = [];
+  private currentStatus: PrinterStatus = PrinterStatus.DISCONNECTED;
+  // iOS negocia el MTU automáticamente al conectar; se actualiza en scanAndConnect.
+  // Default conservador de 20 bytes (mínimo BLE) por si la negociación falla.
+  private chunkSize = 20;
+
+  private customDelayMs: number | null = null;
+
+  // Delay mínimo para que el chip BLE (CC41/HM-10) pueda drenar el buffer UART.
+  // Asumimos UART a ~115200 baud (11.5 bytes/ms) como escenario optimista.
+  // Fórmula: ceil(chunkSize / 10) → mínimo 2ms para chunks muy pequeños.
+  // Si customDelayMs está configurado (desde Ajustes), ese valor tiene prioridad.
+  private get chunkDelayMs(): number {
+    if (this.customDelayMs !== null) return this.customDelayMs;
+    return Math.max(2, Math.ceil(this.chunkSize / 10));
+  }
+
+  setCustomDelay(ms: number | null) { this.customDelayMs = ms; }
+
+  getChunkSize() { return this.chunkSize; }
+
+  onStatusChange(listener: StatusListener) {
+    this.listeners.push(listener);
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== listener);
+    };
+  }
+
+  private setStatus(status: PrinterStatus, message?: string) {
+    this.currentStatus = status;
+    this.listeners.forEach((l) => l(status, message));
+  }
+
+  getStatus() {
+    return this.currentStatus;
+  }
+
+  private async checkBluetoothOn(): Promise<boolean> {
+    const state = await this.manager.state();
+    if (state !== BleState.PoweredOn) {
+      this.setStatus(PrinterStatus.BLUETOOTH_OFF, 'El Bluetooth del teléfono está apagado');
+      return false;
+    }
+    return true;
+  }
+
+  async scanAndConnect(onFound?: (name: string) => void): Promise<void> {
+    const btReady = await this.checkBluetoothOn();
+    if (!btReady) {
+      throw new Error('Activa el Bluetooth de tu teléfono para continuar');
+    }
+
+    this.setStatus(PrinterStatus.SCANNING);
+
+    return new Promise((resolve, reject) => {
+      let found = false;
+
+      const timeout = setTimeout(() => {
+        if (!found) {
+          this.manager.stopDeviceScan();
+          this.setStatus(PrinterStatus.ERROR, 'No se encontró la impresora MP210 cerca');
+          reject(new Error('No se encontró la impresora MP210. Verifica que esté encendida y cerca.'));
+        }
+      }, 12000);
+
+      this.manager.startDeviceScan(null, null, async (error, device) => {
+        if (error) {
+          clearTimeout(timeout);
+          this.setStatus(PrinterStatus.ERROR, error.message);
+          reject(new Error('Error al escanear: ' + error.message));
+          return;
+        }
+
+        if (device?.name?.includes('MP210') && !found) {
+          found = true;
+          clearTimeout(timeout);
+          this.manager.stopDeviceScan();
+          onFound?.(device.name);
+          this.setStatus(PrinterStatus.CONNECTING);
+
+          try {
+            const connected = await device.connect();
+            await connected.discoverAllServicesAndCharacteristics();
+
+            // Pedir MTU mayor explícitamente. En iOS Core Bluetooth lo negocia
+            // automáticamente, pero algunos chips CC41 solo responden si el central
+            // lo pide. Si el chip no lo soporta, queda en 23 (20B payload).
+            try { await connected.requestMTU(512); } catch { /* chip no lo soporta */ }
+
+            this.chunkSize = Math.max(20, connected.mtu - 3);
+
+            this.device = connected;
+            this.setStatus(PrinterStatus.CONNECTING,
+              `MTU: ${connected.mtu}B → chunk: ${this.chunkSize}B, delay: ${this.chunkDelayMs}ms`);
+
+            connected.onDisconnected((disconnectError) => {
+              this.device = null;
+              this.chunkSize = 20;
+              this.setStatus(
+                PrinterStatus.DISCONNECTED,
+                disconnectError ? 'La impresora se desconectó inesperadamente' : 'Impresora desconectada'
+              );
+            });
+
+            this.setStatus(PrinterStatus.CONNECTED);
+            resolve();
+          } catch (e: any) {
+            this.setStatus(PrinterStatus.ERROR, e.message);
+            reject(new Error('No se pudo conectar a la impresora: ' + e.message));
+          }
+        }
+      });
+    });
+  }
+
+  /** Envía un payload completo en chunks del tamaño MTU negociado. */
+  private async sendBytes(payload: Uint8Array): Promise<void> {
+    // Pipelining: envía PIPELINE chunks en paralelo por cada "ráfaga".
+    // Cuando el chip BLE tiene espacio en la ventana de conexión, varios
+    // chunks pueden ir en el mismo evento BLE, reduciendo el tiempo total.
+    const PIPELINE = 6;
+    const batchDelay = this.chunkDelayMs * PIPELINE;
+
+    for (let i = 0; i < payload.length; i += this.chunkSize * PIPELINE) {
+      const writes: Promise<void>[] = [];
+      for (let p = 0; p < PIPELINE; p++) {
+        const start = i + p * this.chunkSize;
+        if (start >= payload.length) break;
+        const chunk = payload.subarray(start, Math.min(start + this.chunkSize, payload.length));
+        writes.push(this.writeChunkWithRetry(base64.fromByteArray(chunk), 3));
+      }
+      await Promise.all([
+        Promise.all(writes),
+        new Promise((r) => setTimeout(r, batchDelay)),
+      ]);
+    }
+  }
+
+  /** Envía bytes ESC/POS crudos sin encabezado ni pie — para payloads compuestos (logo + texto). */
+  async sendRaw(payload: Uint8Array): Promise<void> {
+    if (!this.device) {
+      this.setStatus(PrinterStatus.ERROR, 'Sin conexión');
+      throw new Error('La impresora no está conectada. Conéctala primero.');
+    }
+    this.setStatus(PrinterStatus.PRINTING);
+    try {
+      await this.sendBytes(payload);
+      this.setStatus(PrinterStatus.CONNECTED, 'Enviado correctamente');
+    } catch (e: any) {
+      this.setStatus(PrinterStatus.ERROR, e.message);
+      throw new Error('Falló el envío a la impresora: ' + e.message);
+    }
+  }
+
+  async print(text: string): Promise<void> {
+    if (!this.device) {
+      this.setStatus(PrinterStatus.ERROR, 'Intento de imprimir sin conexión');
+      throw new Error('La impresora no está conectada. Conéctala primero.');
+    }
+    this.setStatus(PrinterStatus.PRINTING);
+    try {
+      const escInit = [0x1b, 0x40];
+      const textBytes = textToPrinterBytes(text + '\n\n\n');
+      const cut = [0x1d, 0x56, 0x00];
+      await this.sendBytes(concatBytes([escInit, textBytes, cut]));
+      this.setStatus(PrinterStatus.CONNECTED, 'Impresión enviada correctamente');
+    } catch (e: any) {
+      this.setStatus(PrinterStatus.ERROR, 'Error al imprimir: ' + e.message);
+      throw new Error('Falló el envío a la impresora. Verifica que tenga papel y esté encendida, e intenta de nuevo.');
+    }
+  }
+
+  /** Envía bytes ESC/POS ya preparados (sin dithering en JS). Usar con renderPDFPageAsEscPosBytes. */
+  async printRawEscPos(escPosBytes: Uint8Array): Promise<void> {
+    if (!this.device) {
+      this.setStatus(PrinterStatus.ERROR, 'Intento de imprimir sin conexión');
+      throw new Error('La impresora no está conectada. Conéctala primero.');
+    }
+    this.setStatus(PrinterStatus.PRINTING);
+    try {
+      const escInit       = new Uint8Array([0x1b, 0x40]); // init
+      const resetSpacing  = new Uint8Array([0x1b, 0x32]); // ESC 2: spacing estándar
+      // 4 LF × ~3.5 mm = ~14 mm de papel en blanco para cortar limpio
+      const feed          = new Uint8Array(4).fill(0x0a);
+
+      const payload = new Uint8Array(
+        escInit.length + escPosBytes.length + resetSpacing.length + feed.length
+      );
+      payload.set(escInit, 0);
+      payload.set(escPosBytes, escInit.length);
+      payload.set(resetSpacing, escInit.length + escPosBytes.length);
+      payload.set(feed, escInit.length + escPosBytes.length + resetSpacing.length);
+
+      await this.sendBytes(payload);
+      this.setStatus(PrinterStatus.CONNECTED, 'Imagen enviada correctamente');
+    } catch (e: any) {
+      this.setStatus(PrinterStatus.ERROR, 'Error al imprimir: ' + e.message);
+      throw new Error('Falló el envío a la impresora. Verifica que tenga papel y esté encendida.');
+    }
+  }
+
+  async printImage(pixels: ArrayLike<number>, width: number, height: number): Promise<void> {
+    if (!this.device) {
+      this.setStatus(PrinterStatus.ERROR, 'Intento de imprimir sin conexión');
+      throw new Error('La impresora no está conectada. Conéctala primero.');
+    }
+    this.setStatus(PrinterStatus.PRINTING);
+    try {
+      const escInit = new Uint8Array([0x1b, 0x40]);
+      const imageBytes = grayscaleImageToEscPos(pixels, width, height);
+      const feed = new Uint8Array([0x0a, 0x0a, 0x0a]);
+
+      const payload = new Uint8Array(escInit.length + imageBytes.length + feed.length);
+      payload.set(escInit, 0);
+      payload.set(imageBytes, escInit.length);
+      payload.set(feed, escInit.length + imageBytes.length);
+
+      await this.sendBytes(payload);
+      this.setStatus(PrinterStatus.CONNECTED, 'Imagen enviada correctamente');
+    } catch (e: any) {
+      this.setStatus(PrinterStatus.ERROR, 'Error al imprimir imagen: ' + e.message);
+      throw new Error('Falló el envío de la imagen. Verifica que la impresora tenga papel y esté encendida.');
+    }
+  }
+
+  private async writeChunkWithRetry(base64Chunk: string, retries: number): Promise<void> {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        if (!this.device) throw new Error('Dispositivo desconectado durante la impresión');
+        await this.device.writeCharacteristicWithoutResponseForService(
+          SERVICE_UUID,
+          WRITE_CHAR_UUID,
+          base64Chunk
+        );
+        return;
+      } catch (e) {
+        if (attempt === retries) throw e;
+        await new Promise((r) => setTimeout(r, 100 * attempt));
+      }
+    }
+  }
+
+  disconnect() {
+    this.device?.cancelConnection();
+    this.device = null;
+    this.chunkSize = 20;
+    this.setStatus(PrinterStatus.DISCONNECTED);
+  }
+}
+
+export default new PrinterService();
