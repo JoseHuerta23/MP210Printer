@@ -181,23 +181,27 @@ class PrinterService {
   }
 
   /**
-   * Flujo de conexión simple (sin picker): busca dispositivos y conecta
-   * automáticamente al primero que encuentre con el filtro de nombre.
-   * Se usa para autoConnect silencioso al iniciar la app.
+   * Auto-connect silencioso al iniciar la app.
+   * Solo conecta si el dispositivo previamente guardado (por ID) está visible.
+   * No auto-conecta a dispositivos desconocidos: requiere confirmación manual
+   * la primera vez para evitar que un dispositivo cercano con el mismo nombre
+   * o UUID genérico sea tomado como la impresora válida.
    */
   async scanAndConnect(opts: {
     nameFilter?: string;
     savedDeviceId?: string | null;
   } = {}): Promise<void> {
-    const devices = await this.scanDevices({ ...opts, timeoutMs: 8000 });
-    if (devices.length === 0) {
-      this.setStatus(PrinterStatus.ERROR, 'No se encontró la impresora cerca');
-      throw new Error('No se encontró la impresora. Verifica que esté encendida y cerca.');
+    if (!opts.savedDeviceId) {
+      this.setStatus(PrinterStatus.DISCONNECTED);
+      throw new Error('Conecta la impresora manualmente la primera vez.');
     }
-    const savedDevice = opts.savedDeviceId
-      ? (devices.find(d => d.id === opts.savedDeviceId) ?? null)
-      : null;
-    await this.connectToDevice(savedDevice ?? devices[0]);
+    const devices = await this.scanDevices({ ...opts, timeoutMs: 8000 });
+    const savedDevice = devices.find(d => d.id === opts.savedDeviceId) ?? null;
+    if (!savedDevice) {
+      this.setStatus(PrinterStatus.DISCONNECTED);
+      throw new Error('No se encontró la impresora guardada. Conéctala manualmente.');
+    }
+    await this.connectToDevice(savedDevice);
   }
 
   /** Envía un payload completo en chunks del tamaño MTU negociado. */
