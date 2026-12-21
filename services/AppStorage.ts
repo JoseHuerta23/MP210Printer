@@ -19,6 +19,7 @@ export type AppSettings = {
   footerText: string;
   historyLimit: 25 | 50 | 100;
   theme: 'system' | 'light' | 'dark';
+  savedDeviceId: string | null;
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -31,6 +32,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   footerText: '',
   historyLimit: 50,
   theme: 'system',
+  savedDeviceId: null,
 };
 
 function docFile(name: string): File {

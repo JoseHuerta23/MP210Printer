@@ -33,7 +33,6 @@ function withShareExtensionTarget(config) {
         const project  = cfg.modResults;
         const appName  = cfg.modRequest.projectName;
         const iosRoot  = cfg.modRequest.platformProjectRoot;
-        const objects  = project.hash.project.objects;
 
         const extDir     = path.join(iosRoot, SHARE_EXT_NAME);
         const mainAppDir = path.join(iosRoot, appName);
@@ -72,8 +71,13 @@ function withShareExtensionTarget(config) {
             extTarget.pbxNativeTarget.buildConfigurationList,
             {
                 SWIFT_VERSION: '"5.0"',
+                CODE_SIGN_STYLE: '"Manual"',
+                CODE_SIGN_IDENTITY: '"Apple Distribution"',
                 CODE_SIGN_ENTITLEMENTS: `"${SHARE_EXT_NAME}/${SHARE_EXT_NAME}.entitlements"`,
                 IPHONEOS_DEPLOYMENT_TARGET: '"16.4"',
+                MARKETING_VERSION: `"${cfg.version}"`,
+                CURRENT_PROJECT_VERSION: '"1"',
+                DEVELOPMENT_TEAM: `"${cfg.ios?.appleTeamId || ''}"`,
             }
         );
 
@@ -85,74 +89,30 @@ function withShareExtensionTarget(config) {
             { CODE_SIGN_ENTITLEMENTS: `"${appName}/${appName}.entitlements"` }
         );
 
+        // ── Agregar Sources build phase al target de la extensión ──────────
+        // addTarget('app_extension') deja buildPhases vacío — hay que añadir
+        // el Sources phase explícitamente antes de poder compilar Swift.
+        project.addBuildPhase([], 'PBXSourcesBuildPhase', 'Sources', extTarget.uuid);
+
+        // ── Crear grupo PBX para los fuentes de la extensión ───────────────
+        const extPbxGroup = project.addPbxGroup([], SHARE_EXT_NAME, SHARE_EXT_NAME);
+
+        // Añadir el grupo al navigator del proyecto
+        const rootGroupKey = project.getFirstProject().firstProject.mainGroup;
+        if (rootGroupKey) {
+            project.addToPbxGroup(
+                { fileRef: extPbxGroup.uuid, basename: SHARE_EXT_NAME },
+                rootGroupKey
+            );
+        }
+
         // ── Agregar ShareViewController.swift al Sources del extTarget ───────
-        //
-        // addTarget() ya crea el PBXSourcesBuildPhase vacío para la extensión.
-        // Lo buscamos en buildPhases del target recién creado, que contiene el
-        // UUID real de ese phase. Luego inyectamos PBXFileReference + PBXBuildFile.
-
-        const extNativeTarget = extTarget.pbxNativeTarget;
-
-        // Encontrar el UUID del Sources phase de la extensión
-        let sourcesBuildPhaseUUID = null;
-        for (const phaseRef of (extNativeTarget.buildPhases || [])) {
-            const uuid = phaseRef.value;
-            if (objects.PBXSourcesBuildPhase && objects.PBXSourcesBuildPhase[uuid]) {
-                sourcesBuildPhaseUUID = uuid;
-                break;
-            }
-        }
-
-        if (!sourcesBuildPhaseUUID) {
-            console.error('[withShareExtension] ⚠️  No se encontró PBXSourcesBuildPhase para', SHARE_EXT_NAME);
-            return cfg;
-        }
-
-        // Generar UUIDs para el file reference y el build file
-        const fileRefUUID   = project.generateUuid();
-        const buildFileUUID = project.generateUuid();
-
-        // PBXFileReference — apunta a ShareViewController.swift (relativo al grupo)
-        objects.PBXFileReference = objects.PBXFileReference || {};
-        objects.PBXFileReference[fileRefUUID] = {
-            isa:               'PBXFileReference',
-            lastKnownFileType: 'sourcecode.swift',
-            name:              '"ShareViewController.swift"',
-            path:              '"ShareViewController.swift"',
-            sourceTree:        '"<group>"',
-        };
-        objects.PBXFileReference[`${fileRefUUID}_comment`] = 'ShareViewController.swift';
-
-        // PBXBuildFile — enlaza el file reference con la fase de compilación
-        objects.PBXBuildFile = objects.PBXBuildFile || {};
-        objects.PBXBuildFile[buildFileUUID] = {
-            isa:              'PBXBuildFile',
-            fileRef:          fileRefUUID,
-            fileRef_comment:  'ShareViewController.swift',
-        };
-        objects.PBXBuildFile[`${buildFileUUID}_comment`] = 'ShareViewController.swift in Sources';
-
-        // Añadir el build file al Sources phase de la extensión
-        const sourcesPhase = objects.PBXSourcesBuildPhase[sourcesBuildPhaseUUID];
-        sourcesPhase.files = sourcesPhase.files || [];
-        sourcesPhase.files.push({
-            value:   buildFileUUID,
-            comment: 'ShareViewController.swift in Sources',
-        });
-
-        // Añadir el file reference al PBXGroup del target de la extensión
-        // (para que Xcode muestre el archivo en el navigator)
-        const extGroupKey = project.findPBXGroupKey({ name: SHARE_EXT_NAME })
-            || project.findPBXGroupKey({ path: SHARE_EXT_NAME });
-
-        if (extGroupKey && objects.PBXGroup && objects.PBXGroup[extGroupKey]) {
-            const children = objects.PBXGroup[extGroupKey].children || [];
-            const alreadyAdded = children.some(c => c.value === fileRefUUID);
-            if (!alreadyAdded) {
-                children.push({ value: fileRefUUID, comment: 'ShareViewController.swift' });
-                objects.PBXGroup[extGroupKey].children = children;
-            }
-        }
+        // El grupo ya tiene path=SHARE_EXT_NAME; aquí solo el nombre del archivo.
+        project.addSourceFile(
+            'ShareViewController.swift',
+            { target: extTarget.uuid },
+            extPbxGroup.uuid
+        );
 
         return cfg;
     });
@@ -179,9 +139,9 @@ function infoPlistXML(extName) {
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionAttributes</key>

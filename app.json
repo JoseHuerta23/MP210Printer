@@ -2,29 +2,35 @@
   "expo": {
     "name": "MP210Printer",
     "slug": "MP210Printer",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
-    "icon": "./assets/AppIcon-1024.png",
-    "userInterfaceStyle": "light",
-    "splash": {
-      "image": "./assets/AppIcon-1024.png",
-      "backgroundColor": "#2E6BEA",
-      "resizeMode": "contain"
-    },
+    "icon": "./assets/mp210-logo-ticket.png",
+    "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.josehuerta.mp210printer",
-      "splash": {
-        "image": "./assets/AppIcon-1024.png",
-        "backgroundColor": "#2E6BEA",
-        "resizeMode": "contain",
-        "tabletImage": "./assets/AppIcon-1024.png"
+      "appleTeamId": "YMY7YFD32D",
+      "appExtensions": [
+        {
+          "targetName": "MP210PrinterShare",
+          "bundleIdentifier": "com.josehuerta.mp210printer.share",
+          "entitlements": {
+            "com.apple.security.application-groups": [
+              "group.com.josehuerta.mp210printer"
+            ]
+          }
+        }
+      ],
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "MP210 Printer usa Bluetooth para conectarse a la impresora térmica.",
+        "NSBluetoothPeripheralUsageDescription": "MP210 Printer usa Bluetooth para conectarse a la impresora térmica.",
+        "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#2E6BEA",
-        "foregroundImage": "./assets/AppIcon-1024.png"
+        "backgroundColor": "#0B0B10",
+        "foregroundImage": "./assets/mp210-logo-ticket.png"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.josehuerta.mp210printer",
@@ -49,12 +55,14 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#2E6BEA",
+          "backgroundColor": "#0B0B10",
           "image": "./assets/AppIcon-1024.png",
-          "imageWidth": 200,
+          "imageWidth": 120,
           "resizeMode": "contain"
         }
-      ]
+      ],
+      "expo-build-properties",
+      "./plugins/withResourceBundleSigning"
     ],
     "extra": {
       "eas": {

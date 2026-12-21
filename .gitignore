@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Credenciales locales EAS (no subir al repo)
+credentials.json
+credentials/

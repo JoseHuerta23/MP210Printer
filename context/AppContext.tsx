@@ -5,7 +5,7 @@ import {
 import { Alert, AppState, Linking } from 'react-native';
 import { Asset } from 'expo-asset';
 
-import PrinterService, { PrinterStatus } from '../services/PrinterService';
+import PrinterService, { PrinterStatus, type DiscoveredDevice } from '../services/PrinterService';
 import { getPDFPageCount, renderPDFPageAsEscPosBytes, renderPDFPageAsPng } from '../services/PDFRasterizer';
 import { checkPendingPDF, clearPendingPDF } from '../services/AppGroupBridge';
 import { loadImageAsGrayscale } from '../services/ImageLoader';
@@ -40,7 +40,11 @@ type AppContextValue = {
   showComposer: boolean;
   isBusy: boolean;
   isConnected: boolean;
+  discoveredDevices: DiscoveredDevice[];
+  showDevicePicker: boolean;
   connect: () => Promise<void>;
+  selectDevice: (device: DiscoveredDevice) => Promise<void>;
+  cancelDevicePicker: () => void;
   disconnect: () => void;
   applySettings: (s: AppSettings) => void;
   clearCache: () => void;
@@ -88,6 +92,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [previewVisible, setPreviewVisible] = useState(false);
   const [previewData, setPreviewData]       = useState<PreviewData | null>(null);
   const [showComposer, setShowComposer]     = useState(false);
+  const [discoveredDevices, setDiscoveredDevices] = useState<DiscoveredDevice[]>([]);
+  const [showDevicePicker, setShowDevicePicker]   = useState(false);
 
   const appState    = useRef(AppState.currentState);
   const printing    = useRef(false);
@@ -316,8 +322,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // ── Conectar / Desconectar ────────────────────────────────────────────────
   const connect = useCallback(async () => {
-    try { await PrinterService.scanAndConnect(); }
-    catch (e: any) { Alert.alert('No se pudo conectar', e.message); }
+    const s = settingsRef.current;
+    try {
+      const devices = await PrinterService.scanDevices({
+        nameFilter: s.printerName || 'MP210',
+        savedDeviceId: s.savedDeviceId,
+      });
+
+      if (devices.length === 0) {
+        Alert.alert(
+          'No se encontró impresora',
+          'Verifica que esté encendida y cerca del teléfono.\n\nSi cambiaste el nombre del dispositivo, actualízalo en Ajustes → Nombre de impresora.'
+        );
+        return;
+      }
+
+      // Si hay una impresora guardada en la lista, conectar directamente.
+      // Si solo hay una, conectar también directamente. Solo mostrar el
+      // selector cuando hay múltiples y ninguna es la guardada.
+      const savedDevice = s.savedDeviceId
+        ? devices.find(d => d.id === s.savedDeviceId)
+        : null;
+
+      if (savedDevice || devices.length === 1) {
+        const target = savedDevice ?? devices[0];
+        await PrinterService.connectToDevice(target);
+        if (target.id !== s.savedDeviceId) {
+          applySettings({ ...s, savedDeviceId: target.id });
+        }
+      } else {
+        setDiscoveredDevices(devices);
+        setShowDevicePicker(true);
+      }
+    } catch (e: any) {
+      Alert.alert('No se pudo conectar', e.message);
+    }
+  }, [applySettings]);
+
+  const selectDevice = useCallback(async (device: DiscoveredDevice) => {
+    setShowDevicePicker(false);
+    setDiscoveredDevices([]);
+    try {
+      await PrinterService.connectToDevice(device);
+      applySettings({ ...settingsRef.current, savedDeviceId: device.id });
+    } catch (e: any) {
+      Alert.alert('No se pudo conectar', e.message);
+    }
+  }, [applySettings]);
+
+  const cancelDevicePicker = useCallback(() => {
+    setShowDevicePicker(false);
+    setDiscoveredDevices([]);
   }, []);
 
   const disconnect = useCallback(() => {
@@ -329,7 +384,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     Promise.all([loadSettings(), loadHistory()]).then(([s, h]) => {
       applySettings(s);
       setHistory(h);
-      if (s.autoConnect) PrinterService.scanAndConnect().catch(() => {});
+      if (s.autoConnect) {
+        PrinterService.scanAndConnect({
+          nameFilter: s.printerName || 'MP210',
+          savedDeviceId: s.savedDeviceId,
+        }).then(() => {
+          // Si conectó a un dispositivo nuevo (no guardado), lo guardamos
+          // Sin embargo scanAndConnect ya conecta al savedDeviceId si existe
+        }).catch(() => { /* silencioso en auto-connect */ });
+      }
       setAppReady(true);
     });
 
@@ -365,14 +428,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     appReady, status, progress, settings, history, pendingInfo,
     previewVisible, previewData, showComposer,
     isBusy, isConnected,
-    connect, disconnect, applySettings, clearCache, clearPrintHistory,
+    discoveredDevices, showDevicePicker,
+    connect, selectDevice, cancelDevicePicker, disconnect,
+    applySettings, clearCache, clearPrintHistory,
     showPreview, handlePrintFromPreview, handleReprint, printTestPage, deletePending,
     reprintEntry,
     setShowComposer, setPreviewVisible, setPreviewData,
   }), [
     appReady, status, progress, settings, history, pendingInfo,
     previewVisible, previewData, showComposer, isBusy, isConnected,
-    connect, disconnect, applySettings, clearCache, clearPrintHistory,
+    discoveredDevices, showDevicePicker,
+    connect, selectDevice, cancelDevicePicker, disconnect,
+    applySettings, clearCache, clearPrintHistory,
     showPreview, handlePrintFromPreview, handleReprint, printTestPage, deletePending,
     reprintEntry,
   ]);

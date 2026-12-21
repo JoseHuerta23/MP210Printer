@@ -6,6 +6,12 @@ import { grayscaleImageToEscPos } from './ImagePrinting';
 const SERVICE_UUID = '49535343-FE7D-4AE5-8FA9-9FAFD205E455';
 const WRITE_CHAR_UUID = '49535343-8841-43F4-A8D4-ECBE34729BB3';
 
+export type DiscoveredDevice = {
+  id: string;
+  name: string;
+  rssi: number | null;
+};
+
 // Milisegundos de pausa entre chunks. Ajustar hacia abajo (ej. 10) si la
 // impresora no muestra artefactos; subir (ej. 30) si se corrompen líneas.
 // El delay se calcula dinámicamente en función del chunk size (ver chunkDelayMs).
@@ -84,73 +90,114 @@ class PrinterService {
     return true;
   }
 
-  async scanAndConnect(onFound?: (name: string) => void): Promise<void> {
+  /**
+   * Escanea dispositivos BLE cercanos y devuelve los que coincidan con alguno
+   * de estos criterios: nombre contiene nameFilter, anuncian el SERVICE_UUID,
+   * o su ID coincide con savedDeviceId (impresora guardada previamente).
+   */
+  async scanDevices(opts: {
+    timeoutMs?: number;
+    nameFilter?: string;
+    savedDeviceId?: string | null;
+  } = {}): Promise<DiscoveredDevice[]> {
     const btReady = await this.checkBluetoothOn();
-    if (!btReady) {
-      throw new Error('Activa el Bluetooth de tu teléfono para continuar');
-    }
+    if (!btReady) throw new Error('Activa el Bluetooth de tu teléfono para continuar');
 
+    const { timeoutMs = 8000, nameFilter = 'MP210', savedDeviceId = null } = opts;
     this.setStatus(PrinterStatus.SCANNING);
 
     return new Promise((resolve, reject) => {
-      let found = false;
+      const found = new Map<string, DiscoveredDevice>();
 
-      const timeout = setTimeout(() => {
-        if (!found) {
-          this.manager.stopDeviceScan();
-          this.setStatus(PrinterStatus.ERROR, 'No se encontró la impresora MP210 cerca');
-          reject(new Error('No se encontró la impresora MP210. Verifica que esté encendida y cerca.'));
-        }
-      }, 12000);
+      const finish = () => {
+        this.manager.stopDeviceScan();
+        this.setStatus(PrinterStatus.DISCONNECTED);
+        resolve(
+          [...found.values()].sort((a, b) => (b.rssi ?? -100) - (a.rssi ?? -100))
+        );
+      };
 
-      this.manager.startDeviceScan(null, null, async (error, device) => {
+      const timer = setTimeout(finish, timeoutMs);
+
+      this.manager.startDeviceScan(null, { allowDuplicates: false }, (error, device) => {
         if (error) {
-          clearTimeout(timeout);
+          clearTimeout(timer);
+          this.manager.stopDeviceScan();
           this.setStatus(PrinterStatus.ERROR, error.message);
           reject(new Error('Error al escanear: ' + error.message));
           return;
         }
+        if (!device) return;
 
-        if (device?.name?.includes('MP210') && !found) {
-          found = true;
-          clearTimeout(timeout);
-          this.manager.stopDeviceScan();
-          onFound?.(device.name);
-          this.setStatus(PrinterStatus.CONNECTING);
+        const nameOk = nameFilter
+          ? device.name?.toLowerCase().includes(nameFilter.toLowerCase())
+          : false;
+        // Algunos chips CC41/HM-10 anuncian el UUID del servicio en el paquete de advertisement
+        const serviceOk = device.serviceUUIDs?.some(
+          u => u.toUpperCase() === SERVICE_UUID.toUpperCase()
+        );
+        const isSaved = savedDeviceId ? device.id === savedDeviceId : false;
 
-          try {
-            const connected = await device.connect();
-            await connected.discoverAllServicesAndCharacteristics();
-
-            // Pedir MTU mayor explícitamente. En iOS Core Bluetooth lo negocia
-            // automáticamente, pero algunos chips CC41 solo responden si el central
-            // lo pide. Si el chip no lo soporta, queda en 23 (20B payload).
-            try { await connected.requestMTU(512); } catch { /* chip no lo soporta */ }
-
-            this.chunkSize = Math.max(20, connected.mtu - 3);
-
-            this.device = connected;
-            this.setStatus(PrinterStatus.CONNECTING,
-              `MTU: ${connected.mtu}B → chunk: ${this.chunkSize}B, delay: ${this.chunkDelayMs}ms`);
-
-            connected.onDisconnected((disconnectError) => {
-              this.device = null;
-              this.chunkSize = 20;
-              this.setStatus(
-                PrinterStatus.DISCONNECTED,
-                disconnectError ? 'La impresora se desconectó inesperadamente' : 'Impresora desconectada'
-              );
-            });
-
-            this.setStatus(PrinterStatus.CONNECTED);
-            resolve();
-          } catch (e: any) {
-            this.setStatus(PrinterStatus.ERROR, e.message);
-            reject(new Error('No se pudo conectar a la impresora: ' + e.message));
-          }
+        if (nameOk || serviceOk || isSaved) {
+          found.set(device.id, {
+            id: device.id,
+            name: device.name ?? `Dispositivo ${device.id.slice(-4).toUpperCase()}`,
+            rssi: device.rssi ?? null,
+          });
         }
       });
     });
+  }
+
+  /** Conecta a un dispositivo específico por su ID BLE. */
+  async connectToDevice(device: DiscoveredDevice): Promise<void> {
+    this.setStatus(PrinterStatus.CONNECTING);
+    try {
+      const connected = await this.manager.connectToDevice(device.id);
+      await connected.discoverAllServicesAndCharacteristics();
+
+      try { await connected.requestMTU(512); } catch { /* chip no lo soporta */ }
+
+      this.chunkSize = Math.max(20, connected.mtu - 3);
+      this.device = connected;
+
+      this.setStatus(PrinterStatus.CONNECTING,
+        `MTU: ${connected.mtu}B → chunk: ${this.chunkSize}B, delay: ${this.chunkDelayMs}ms`);
+
+      connected.onDisconnected((disconnectError) => {
+        this.device = null;
+        this.chunkSize = 20;
+        this.setStatus(
+          PrinterStatus.DISCONNECTED,
+          disconnectError ? 'La impresora se desconectó inesperadamente' : 'Impresora desconectada'
+        );
+      });
+
+      this.setStatus(PrinterStatus.CONNECTED);
+    } catch (e: any) {
+      this.setStatus(PrinterStatus.ERROR, e.message);
+      throw new Error('No se pudo conectar a la impresora: ' + e.message);
+    }
+  }
+
+  /**
+   * Flujo de conexión simple (sin picker): busca dispositivos y conecta
+   * automáticamente al primero que encuentre con el filtro de nombre.
+   * Se usa para autoConnect silencioso al iniciar la app.
+   */
+  async scanAndConnect(opts: {
+    nameFilter?: string;
+    savedDeviceId?: string | null;
+  } = {}): Promise<void> {
+    const devices = await this.scanDevices({ ...opts, timeoutMs: 8000 });
+    if (devices.length === 0) {
+      this.setStatus(PrinterStatus.ERROR, 'No se encontró la impresora cerca');
+      throw new Error('No se encontró la impresora. Verifica que esté encendida y cerca.');
+    }
+    const savedDevice = opts.savedDeviceId
+      ? (devices.find(d => d.id === opts.savedDeviceId) ?? null)
+      : null;
+    await this.connectToDevice(savedDevice ?? devices[0]);
   }
 
   /** Envía un payload completo en chunks del tamaño MTU negociado. */
